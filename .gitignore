@@ -22,3 +22,9 @@ yarn-error.log*
 # Environment / secrets
 .env
 .env.local
+
+# Local API data (database, uploads, generated JWT secret)
+api/data/
+
+# Local notes, not part of the project
+/security-report-reply.md

@@ -6,6 +6,8 @@ services:
       dockerfile: Dockerfile
     container_name: ctrltab-api
     restart: unless-stopped
+    # Passes `docker stop` on to Node, so the API shuts down cleanly and quickly
+    init: true
     volumes:
       - ctrltab-data:/app/data
     networks:
@@ -13,9 +15,15 @@ services:
     environment:
       - NODE_ENV=production
       - DB_PATH=/app/data/ctrltab.db
-      - JWT_SECRET=${JWT_SECRET:-please-change-this-secret}
+      # Optional. Without it the API generates a secret once and keeps it in the data volume.
+      - JWT_SECRET=${JWT_SECRET:-}
+      # Used only at the very first start, when there are no users yet. Without a password,
+      # the API prints a random one-time password to its log. Either way, the admin must
+      # choose a new password at the first sign-in.
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
+      - ADMIN_INITIAL_PASSWORD=${ADMIN_INITIAL_PASSWORD:-}
+      # Older name of ADMIN_INITIAL_PASSWORD, still read the same way
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
 
   # Frontend + Reverse Proxy - Nginx
   web:

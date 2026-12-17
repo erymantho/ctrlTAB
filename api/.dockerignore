@@ -1,0 +1,3 @@
+# Keep local dependencies and data (database, uploads, jwt-secret) out of the image
+node_modules
+data

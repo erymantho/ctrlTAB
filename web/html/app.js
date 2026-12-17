@@ -314,8 +314,12 @@ function getAuthToken() {
 
 function getCurrentUser() {
     if (currentUser) return currentUser;
-    const json = localStorage.getItem('ctrltab-user');
-    if (json) currentUser = JSON.parse(json);
+    try {
+        const json = localStorage.getItem('ctrltab-user');
+        if (json) currentUser = JSON.parse(json);
+    } catch {
+        currentUser = null;
+    }
     return currentUser;
 }
 
@@ -331,27 +335,155 @@ function logout() {
     window.location.href = '/login.html';
 }
 
-async function checkAuth() {
+class ApiError extends Error {
+    constructor(message, status, code) {
+        super(message);
+        this.name = 'ApiError';
+        this.status = status;
+        this.code = code || null;
+    }
+}
+
+// 401 codes for a session that is gone for good (see the error contract in api/server.js).
+// Only these sign the user out. Network errors, timeouts, 5xx, a proxy's own 401/403 and
+// the service worker's offline answer are ordinary errors and keep the session.
+const DEAD_SESSION_CODES = new Set(['auth_required', 'token_invalid', 'token_expired', 'token_revoked', 'user_not_found']);
+
+function isDeadSession(status, body) {
+    if (status === 401) return Boolean(body && DEAD_SESSION_CODES.has(body.code));
+    // An API older than v1.1.1 answers an expired token with this 403. Kept for one release,
+    // so a frontend that is updated before the API still signs out expired sessions.
+    return status === 403 && Boolean(body && !body.code && body.error === 'Invalid or expired token');
+}
+
+// Never settles: the page is navigating away, or a blocking dialog took over.
+// The caller must not show an error or carry on.
+const PENDING_FOREVER = new Promise(() => {});
+
+async function readJson(response) {
+    const type = response.headers.get('Content-Type') || '';
+    if (!type.includes('application/json')) return null;
+    try {
+        return await response.json();
+    } catch {
+        return null;
+    }
+}
+
+// Every API call goes through here. Returns the Response when it is ok.
+async function apiFetch(endpoint, options = {}) {
+    const { timeout = 15000, headers: extraHeaders, ...fetchOptions } = options;
+    const headers = new Headers(extraHeaders || {});
     const token = getAuthToken();
-    if (!token) {
+    if (token) headers.set('Authorization', `Bearer ${token}`);
+    // FormData sets its own multipart Content-Type
+    if (typeof fetchOptions.body === 'string' && !headers.has('Content-Type')) {
+        headers.set('Content-Type', 'application/json');
+    }
+    if (timeout && !fetchOptions.signal && typeof AbortSignal.timeout === 'function') {
+        fetchOptions.signal = AbortSignal.timeout(timeout);
+    }
+
+    let response;
+    try {
+        response = await fetch(`${API_BASE}${endpoint}`, { ...fetchOptions, headers });
+    } catch {
+        throw new ApiError(t('error.network'), 0, 'network_error');
+    }
+    if (response.ok) return response;
+
+    const offline = response.headers.get('X-Ctrltab-Offline') === '1';
+    const body = await readJson(response);
+    if (!offline && isDeadSession(response.status, body)) {
+        logout();
+        return PENDING_FOREVER;
+    }
+    if (response.status === 403 && body && body.code === 'password_change_required') {
+        showForcedPasswordChange();
+        return PENDING_FOREVER;
+    }
+    const code = (body && body.code) || (offline ? 'offline' : null);
+    const message = offline ? t('error.network') : ((body && body.error) || t('error.request_failed', { status: response.status }));
+    throw new ApiError(message, response.status, code);
+}
+
+// apiFetch plus JSON parsing
+async function apiRequest(endpoint, options = {}) {
+    const response = await apiFetch(endpoint, options);
+    const data = await readJson(response);
+    // A captive portal or a misrouted proxy can answer 200 with an HTML page
+    if (data === null) throw new ApiError(t('error.network'), response.status, 'unexpected_response');
+    return data;
+}
+
+// Prefer the translated text for a known error code
+function apiErrorMessage(error, fallbackKey) {
+    if (error && error.code) {
+        const key = `error.${error.code}`;
+        const translated = t(key);
+        if (translated !== key) return translated;
+    }
+    return (error && error.message) || t(fallbackKey);
+}
+
+// ─── Reaching the server at page load ──────────────────────────
+// While the API cannot be reached (offline, restart, deploy) the token is kept,
+// a banner is shown and the check is retried.
+
+function showConnectionBanner() {
+    let banner = document.getElementById('connectionBanner');
+    if (!banner) {
+        banner = document.createElement('div');
+        banner.id = 'connectionBanner';
+        banner.className = 'connection-banner';
+        banner.setAttribute('role', 'status');
+        document.body.prepend(banner);
+    }
+    banner.textContent = t('banner.reconnecting');
+}
+
+function hideConnectionBanner() {
+    document.getElementById('connectionBanner')?.remove();
+}
+
+const RETRY_DELAYS_MS = [1000, 2000, 5000, 15000, 30000];
+
+// Resolves after `ms`, or earlier when the browser comes back online or the tab becomes visible
+function waitBeforeRetry(ms) {
+    return new Promise(resolve => {
+        const onVisible = () => { if (document.visibilityState === 'visible') done(); };
+        const done = () => {
+            clearTimeout(timer);
+            window.removeEventListener('online', done);
+            document.removeEventListener('visibilitychange', onVisible);
+            resolve();
+        };
+        const timer = setTimeout(done, ms);
+        window.addEventListener('online', done);
+        document.addEventListener('visibilitychange', onVisible);
+    });
+}
+
+async function checkAuth() {
+    if (!getAuthToken()) {
         window.location.href = '/login.html';
         return false;
     }
 
-    try {
-        const res = await fetch(`${API_BASE}/auth/verify`, {
-            headers: { 'Authorization': `Bearer ${token}` }
-        });
-
-        if (!res.ok) throw new Error('Invalid token');
-
-        const data = await res.json();
-        currentUser = data.user;
-        localStorage.setItem('ctrltab-user', JSON.stringify(data.user));
-        return true;
-    } catch {
-        logout();
-        return false;
+    for (let attempt = 0; ; attempt++) {
+        try {
+            // A dead session never returns from here: apiFetch signs out
+            const data = await apiRequest('/auth/verify');
+            if (!data.user) throw new ApiError(t('error.network'), 200, 'unexpected_response');
+            hideConnectionBanner();
+            currentUser = data.user;
+            localStorage.setItem('ctrltab-user', JSON.stringify(data.user));
+            return true;
+        } catch (err) {
+            console.warn('Could not verify the session, retrying:', err.message);
+            showConnectionBanner();
+            await waitBeforeRetry(RETRY_DELAYS_MS[Math.min(attempt, RETRY_DELAYS_MS.length - 1)]);
+        }
     }
 }
 
@@ -382,35 +514,6 @@ const elements = {
 // ═══════════════════════════════════════════════════════════════
 // API Functions
 // ═══════════════════════════════════════════════════════════════
-
-async function apiRequest(endpoint, options = {}) {
-    try {
-        const token = getAuthToken();
-        const response = await fetch(`${API_BASE}${endpoint}`, {
-            headers: {
-                'Content-Type': 'application/json',
-                ...(token ? { 'Authorization': `Bearer ${token}` } : {}),
-                ...options.headers,
-            },
-            ...options,
-        });
-
-        if (response.status === 401 || response.status === 403) {
-            logout();
-            return;
-        }
-
-        if (!response.ok) {
-            const error = await response.json();
-            throw new Error(error.error || 'Request failed');
-        }
-
-        return await response.json();
-    } catch (error) {
-        console.error('API Error:', error);
-        throw error;
-    }
-}
 
 // Collections
 async function getCollections() {
@@ -501,16 +604,8 @@ async function reorderSections(collectionId, orderedIds) {
 async function uploadIcon(file) {
     const formData = new FormData();
     formData.append('icon', file);
-    const res = await fetch('/api/upload/icon', {
-        method: 'POST',
-        headers: { 'Authorization': `Bearer ${getAuthToken()}` },
-        body: formData,
-    });
-    if (!res.ok) {
-        const data = await res.json().catch(() => ({}));
-        throw new Error(data.error || 'Upload failed');
-    }
-    return (await res.json()).url;
+    const data = await apiRequest('/upload/icon', { method: 'POST', body: formData, timeout: 60000 });
+    return data.url;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -531,13 +626,18 @@ function hideLoading() {
     elements.loadingOverlay.classList.remove('active');
 }
 
+// While locked (the forced password change) the modal cannot be closed or replaced
+let _modalLocked = false;
+
 function showModal(title, bodyHTML) {
+    if (_modalLocked) return;
     elements.modalTitle.textContent = title;
     elements.modalBody.innerHTML = bodyHTML;
     elements.modal.classList.add('active');
 }
 
 function hideModal() {
+    if (_modalLocked) return;
     elements.modal.classList.remove('active');
 }
 
@@ -1250,13 +1350,7 @@ async function handleExport(btn) {
     statusEl.textContent = t('export.exporting');
 
     try {
-        const res = await fetch(`${API_BASE}/export`, {
-            headers: { 'Authorization': `Bearer ${getAuthToken()}` },
-        });
-        if (!res.ok) {
-            const data = await res.json().catch(() => ({}));
-            throw new Error(data.error || t('export.failed'));
-        }
+        const res = await apiFetch('/export', { timeout: 60000 });
         const blob = await res.blob();
         const date = new Date().toISOString().split('T')[0];
         const url = URL.createObjectURL(blob);
@@ -1347,13 +1441,7 @@ async function handleImportSubmit() {
     try {
         const formData = new FormData();
         formData.append('file', file);
-        const res = await fetch(`${API_BASE}${endpoints[type]}`, {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${getAuthToken()}` },
-            body: formData,
-        });
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || t('import.failed'));
+        const data = await apiRequest(endpoints[type], { method: 'POST', body: formData, timeout: 120000 });
 
         const { imported } = data;
         statusEl.className = 'import-status import-status--success';
@@ -1899,16 +1987,7 @@ async function handleBgUpload(input) {
     try {
         const formData = new FormData();
         formData.append('background', file);
-        const res = await fetch('/api/upload/background', {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${getAuthToken()}` },
-            body: formData,
-        });
-        if (!res.ok) {
-            const data = await res.json().catch(() => ({}));
-            throw new Error(data.error || 'Upload failed');
-        }
-        const { url } = await res.json();
+        const { url } = await apiRequest('/upload/background', { method: 'POST', body: formData, timeout: 60000 });
         // Mutual exclusion: clear YouTube background
         _backgroundVideo = null;
         localStorage.removeItem('ctrltab-yt-bg');
@@ -2052,54 +2131,102 @@ async function handleDeleteLink(linkId) {
 // Change Password
 // ═══════════════════════════════════════════════════════════════
 
-function showChangePasswordModal() {
-    showModal(t('modal.change_password'), `
-        <form onsubmit="handleChangePassword(event)">
+function passwordFormHtml(forced) {
+    const secondaryButton = forced
+        ? `<button type="button" class="btn-secondary" onclick="logout()">${t('btn.logout')}</button>`
+        : `<button type="button" class="btn-secondary" onclick="hideModal()">${t('btn.cancel')}</button>`;
+    return `
+        ${forced ? `<p class="modal-text">${t('forced_password.intro')}</p>` : ''}
+        <form onsubmit="handleChangePassword(event, ${forced})">
+            <input type="text" name="username" autocomplete="username" style="display: none;">
             <div class="form-group">
                 <label class="form-label">${t('form.current_password')}</label>
-                <input type="password" class="form-input" name="currentPassword" required autofocus>
+                <input type="password" class="form-input" name="currentPassword" autocomplete="current-password" required autofocus>
             </div>
             <div class="form-group">
                 <label class="form-label">${t('form.new_password')}</label>
-                <input type="password" class="form-input" name="newPassword" required minlength="6">
+                <input type="password" class="form-input" name="newPassword" autocomplete="new-password" required minlength="12">
                 <small style="color: var(--color-text-muted); font-size: 12px;">${t('form.password_hint')}</small>
             </div>
             <div class="form-group">
                 <label class="form-label">${t('form.confirm_password')}</label>
-                <input type="password" class="form-input" name="confirmPassword" required minlength="6">
+                <input type="password" class="form-input" name="confirmPassword" autocomplete="new-password" required minlength="12">
             </div>
+            <p class="form-error" data-role="password-error" role="alert" hidden></p>
             <div class="form-actions">
-                <button type="button" class="btn-secondary" onclick="hideModal()">${t('btn.cancel')}</button>
+                ${secondaryButton}
                 <button type="submit" class="btn-primary">${t('btn.change_password')}</button>
             </div>
         </form>
-    `);
+    `;
 }
 
-async function handleChangePassword(event) {
+// Lets password managers store the new password under the right account
+function fillPasswordFormUsername() {
+    const field = elements.modalBody.querySelector('input[name="username"]');
+    if (field) field.value = getCurrentUser()?.username || '';
+}
+
+function showChangePasswordModal() {
+    showModal(t('modal.change_password'), passwordFormHtml(false));
+    fillPasswordFormUsername();
+}
+
+// Shown when the account still has a password set at installation or by an admin.
+// It cannot be closed; the only ways out are a new password or signing out.
+function showForcedPasswordChange() {
+    if (_modalLocked) return;
+    hideLoading();
+    showModal(t('modal.choose_password'), passwordFormHtml(true));
+    fillPasswordFormUsername();
+    _modalLocked = true;
+    elements.modalClose.style.display = 'none';
+    // Keep keyboard focus inside the dialog: the app behind it does nothing until the password is changed
+    document.querySelector('.app-container')?.setAttribute('inert', '');
+}
+
+async function handleChangePassword(event, forced = false) {
     event.preventDefault();
-    const formData = new FormData(event.target);
+    const form = event.target;
+    const formData = new FormData(form);
     const currentPassword = formData.get('currentPassword');
     const newPassword = formData.get('newPassword');
     const confirmPassword = formData.get('confirmPassword');
+    const errorEl = form.querySelector('[data-role="password-error"]');
+    const submitBtn = form.querySelector('button[type="submit"]');
+    const showFormError = message => {
+        errorEl.textContent = message;
+        errorEl.hidden = false;
+    };
+    errorEl.hidden = true;
 
     if (newPassword !== confirmPassword) {
-        alert(t('error.password_mismatch'));
+        showFormError(t('error.password_mismatch'));
         return;
     }
 
+    submitBtn.disabled = true;
     try {
-        showLoading();
-        await apiRequest('/auth/change-password', {
+        const data = await apiRequest('/auth/change-password', {
             method: 'POST',
             body: JSON.stringify({ currentPassword, newPassword })
         });
-        hideLoading();
+        // The API signs out every other device and returns a new token for this one
+        if (data.token) localStorage.setItem('ctrltab-token', data.token);
+        if (data.user) {
+            currentUser = data.user;
+            localStorage.setItem('ctrltab-user', JSON.stringify(data.user));
+        }
+        if (forced) {
+            window.location.reload();
+            return;
+        }
         hideModal();
         alert(t('success.password_changed'));
     } catch (error) {
-        hideLoading();
-        alert(t('error.change_password') + ': ' + error.message);
+        showFormError(apiErrorMessage(error, 'error.change_password'));
+    } finally {
+        submitBtn.disabled = false;
     }
 }
 
@@ -2122,8 +2249,8 @@ function showAddUserModal() {
             </div>
             <div class="form-group">
                 <label class="form-label">${t('form.password_label')}</label>
-                <input type="password" class="form-input" name="password" required minlength="6">
-                <small style="color: var(--color-text-muted); font-size: 12px;">${t('form.password_hint')}</small>
+                <input type="password" class="form-input" name="password" autocomplete="new-password" required minlength="12">
+                <small style="color: var(--color-text-muted); font-size: 12px;">${t('form.temporary_password_hint')}</small>
             </div>
             <div class="form-group">
                 <label class="form-label" style="display: flex; align-items: center; gap: var(--spacing-sm);">
@@ -2158,7 +2285,7 @@ async function handleAddUser(event) {
         refreshUsersInSettings();
     } catch (error) {
         hideLoading();
-        alert(t('error.create_user') + ': ' + error.message);
+        alert(t('error.create_user') + ': ' + apiErrorMessage(error, 'error.create_user'));
     }
 }
 
@@ -2179,7 +2306,8 @@ async function showEditUserModal(userId) {
                 </div>
                 <div class="form-group">
                     <label class="form-label">${t('form.new_password_optional')}</label>
-                    <input type="password" class="form-input" name="password" minlength="6">
+                    <input type="password" class="form-input" name="password" autocomplete="new-password" minlength="12">
+                    <small style="color: var(--color-text-muted); font-size: 12px;">${t('form.temporary_password_hint')}</small>
                 </div>
                 <div class="form-group">
                     <label class="form-label" style="display: flex; align-items: center; gap: var(--spacing-sm);">
@@ -2221,7 +2349,7 @@ async function handleEditUser(event, userId) {
         refreshUsersInSettings();
     } catch (error) {
         hideLoading();
-        alert(t('error.update_user') + ': ' + error.message);
+        alert(t('error.update_user') + ': ' + apiErrorMessage(error, 'error.update_user'));
     }
 }
 
@@ -2320,11 +2448,16 @@ if ('serviceWorker' in navigator) {
 // ═══════════════════════════════════════════════════════════════
 
 (async function init() {
+    _lang = detectLang();
+    applyTranslations();
+
     const authenticated = await checkAuth();
     if (!authenticated) return;
 
-    _lang = detectLang();
-    applyTranslations();
+    if (currentUser.must_change_password) {
+        showForcedPasswordChange();
+        return;
+    }
     loadUserPreferences();
     loadCollections();
 })();

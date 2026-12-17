@@ -1,22 +1,105 @@
 const express = require('express');
-const Database = require('better-sqlite3');
-const cors = require('cors');
 const path = require('path');
 const fs = require('fs');
 const bcrypt = require('bcrypt');
 const jwt = require('jsonwebtoken');
 const multer = require('multer');
 const crypto = require('crypto');
+const { openDatabase } = require('./db');
+const { BCRYPT_COST, KNOWN_DEFAULT_PASSWORDS, checkPasswordPolicy, generatePassword, isKnownDefaultPassword } = require('./passwords');
 
 const app = express();
 const PORT = 3000;
 const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'data', 'ctrltab.db');
-const JWT_SECRET = process.env.JWT_SECRET || 'dev-secret-change-in-production';
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME || 'admin';
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || 'admin123';
-const UPLOADS_DIR = path.join(path.dirname(DB_PATH), 'uploads');
+const DATA_DIR = path.dirname(DB_PATH);
+const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
+const TOKEN_LIFETIME = '7d';
 
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+// ─── Secrets ──────────────────────────────────────────────────────
+// Reads NAME_FILE (Docker secrets) or NAME. Empty means unset.
+function readEnvOrFile(name) {
+  const file = process.env[`${name}_FILE`];
+  if (file) return fs.readFileSync(file, 'utf8').trim();
+  const value = process.env[name];
+  return typeof value === 'string' ? value.trim() : '';
+}
+
+// Secrets that are published in this repository or its docs. Anyone can sign tokens with them.
+const PUBLIC_SECRETS = new Set([
+  'please-change-this-secret',
+  'dev-secret-change-in-production',
+  'your-generated-secret',
+  'changeme',
+  'change-me',
+  'secret',
+]);
+const MIN_SECRET_LENGTH = 32;
+
+function secretProblem(secret) {
+  if (PUBLIC_SECRETS.has(secret.toLowerCase())) return 'is a public default value';
+  if (secret.length < MIN_SECRET_LENGTH) return `is shorter than ${MIN_SECRET_LENGTH} characters`;
+  return null;
+}
+
+function writeSecretFile(file, value) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${value}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+
+// Order: JWT_SECRET_FILE or JWT_SECRET (when strong enough), then the copy in the data volume,
+// then a newly generated secret. A good env value is adopted into the volume, so a later
+// deploy that forgets the variable keeps the same secret and nobody gets logged out.
+// The API never falls back to a value that is written down anywhere.
+function loadJwtSecret() {
+  const file = path.join(DATA_DIR, 'jwt-secret');
+  const fromSecretFile = Boolean(process.env.JWT_SECRET_FILE);
+  let source;
+  let secret = readEnvOrFile('JWT_SECRET');
+
+  if (secret) {
+    const problem = secretProblem(secret);
+    if (problem) {
+      console.warn(`[auth] JWT_SECRET ${problem} and is ignored. Remove it; ctrlTAB keeps its own secret in the data volume.`);
+      secret = '';
+    } else if (fromSecretFile) {
+      // A Docker secret stays where it is; copying it into the volume would defeat its purpose
+      source = 'secret-file';
+    } else {
+      source = 'env';
+      let stored = '';
+      try { stored = fs.readFileSync(file, 'utf8').trim(); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+      if (stored !== secret) writeSecretFile(file, secret);
+    }
+  }
+
+  if (!secret) {
+    try {
+      const stored = fs.readFileSync(file, 'utf8').trim();
+      if (stored && !secretProblem(stored)) {
+        secret = stored;
+        source = 'file';
+      }
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+  }
+
+  if (!secret) {
+    secret = crypto.randomBytes(32).toString('hex');
+    writeSecretFile(file, secret);
+    source = 'generated';
+  }
+
+  // The fingerprint makes a secret change (and the mass logout it causes) visible in the logs.
+  const fingerprint = crypto.createHash('sha256').update(secret).digest('hex').slice(0, 8);
+  console.log(`[auth] JWT secret source=${source} fingerprint=${fingerprint}`);
+  return secret;
+}
+
+const JWT_SECRET = loadJwtSecret();
 
 const upload = multer({
   storage: multer.diskStorage({
@@ -86,112 +169,198 @@ const uploadBg = multer({
 });
 
 // Middleware
-app.use(cors());
-app.use(express.json());
+app.disable('x-powered-by');
+app.use(express.json({ limit: '100kb' }));
+// API answers are per user: never let a browser or proxy cache them (uploads are excluded)
+app.use('/api', (req, res, next) => {
+  if (!req.path.startsWith('/uploads/')) res.set('Cache-Control', 'no-store');
+  next();
+});
 app.use('/api/uploads', express.static(UPLOADS_DIR));
 
 // ─── Database Setup ───────────────────────────────────────────────
-const db = new Database(DB_PATH);
-db.pragma('journal_mode = WAL');
-db.pragma('foreign_keys = ON');
+const db = openDatabase(DB_PATH);
 
-db.exec(`
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT NOT NULL UNIQUE,
-    password_hash TEXT NOT NULL,
-    is_admin BOOLEAN DEFAULT 0,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
+// ─── Request helpers ─────────────────────────────────────────────
+// Express 4 does not catch rejected promises. Without this wrapper one bad request
+// to an async route takes the whole process down.
+const ah = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
-  CREATE TABLE IF NOT EXISTS collections (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    icon TEXT DEFAULT NULL,
-    sort_order INTEGER DEFAULT 0,
-    user_id INTEGER REFERENCES users(id) ON DELETE CASCADE,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
-  );
-
-  CREATE TABLE IF NOT EXISTS sections (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    collection_id INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    sort_order INTEGER DEFAULT 0,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (collection_id) REFERENCES collections(id) ON DELETE CASCADE
-  );
-
-  CREATE TABLE IF NOT EXISTS links (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    section_id INTEGER NOT NULL,
-    title TEXT NOT NULL,
-    url TEXT NOT NULL,
-    favicon TEXT DEFAULT NULL,
-    sort_order INTEGER DEFAULT 0,
-    created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (section_id) REFERENCES sections(id) ON DELETE CASCADE
-  );
-`);
-
-// Migration: add user_id column if upgrading from older version
-const collectionColumns = db.pragma('table_info(collections)');
-if (!collectionColumns.some(col => col.name === 'user_id')) {
-  console.log('Migrating database: adding user_id to collections...');
-  db.exec('ALTER TABLE collections ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE CASCADE');
+function sendError(res, status, code, message) {
+  return res.status(status).json({ error: message, code });
 }
 
-// Migration: add preferences column to users
-const userColumns = db.pragma('table_info(users)');
-if (!userColumns.some(col => col.name === 'preferences')) {
-  console.log('Migrating database: adding preferences to users...');
-  db.exec("ALTER TABLE users ADD COLUMN preferences TEXT DEFAULT '{}'");
+function toPositiveInt(value) {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? value : null;
+  if (typeof value === 'string' && /^[1-9]\d{0,15}$/.test(value)) {
+    const n = Number(value);
+    return Number.isSafeInteger(n) ? n : null;
+  }
+  return null;
 }
 
-// ─── Admin User Seeding ──────────────────────────────────────────
-async function seedAdmin() {
-  const existing = db.prepare('SELECT * FROM users WHERE is_admin = 1').get();
+// Generous limits: they only stop absurd input, and must not reject data that older versions accepted
+const TEXT_MAX = 8192;
+const NAME_MAX = 1024;
+const isNonEmptyString = (value, max = TEXT_MAX) => typeof value === 'string' && value.trim() !== '' && value.length <= max;
+const isOptionalString = (value, max = TEXT_MAX) => value === undefined || value === null || (typeof value === 'string' && value.length <= max);
+const isOptionalInt = value => value === undefined || value === null || Number.isSafeInteger(value);
+const isOptionalBool = value => value === undefined || typeof value === 'boolean';
+const USERNAME_MAX = 64;
 
-  if (!existing) {
-    console.log(`Creating admin user: ${ADMIN_USERNAME}`);
-    const hash = await bcrypt.hash(ADMIN_PASSWORD, 10);
-    const result = db.prepare('INSERT INTO users (username, password_hash, is_admin) VALUES (?, ?, 1)')
-      .run(ADMIN_USERNAME, hash);
-    // Assign any orphaned collections to admin
+// ─── First start ──────────────────────────────────────────────────
+// The env only provides the *initial* admin password. It is used once, when the users
+// table is empty, and never written over an existing account afterwards.
+function initialAdminPassword() {
+  const value = readEnvOrFile('ADMIN_INITIAL_PASSWORD');
+  if (value) return { value, name: 'ADMIN_INITIAL_PASSWORD' };
+  // Older installs set ADMIN_PASSWORD; it is read the same way.
+  return { value: readEnvOrFile('ADMIN_PASSWORD'), name: 'ADMIN_PASSWORD' };
+}
+
+function printOneTimePassword(title, username, password) {
+  console.log([
+    '',
+    '================================================================',
+    ` ctrlTAB: ${title}`,
+    `   username:           ${username}`,
+    `   ONE-TIME password:  ${password}`,
+    ' Sign in with it; you will be asked to choose your own password.',
+    '================================================================',
+    '',
+  ].join('\n'));
+}
+
+function createFirstAdmin() {
+  const envPassword = initialAdminPassword();
+  const username = readEnvOrFile('ADMIN_USERNAME') || 'admin';
+  if (username.length > USERNAME_MAX) throw new Error(`ADMIN_USERNAME is longer than ${USERNAME_MAX} characters`);
+
+  let password = envPassword.value;
+  let generated = false;
+  if (password && isKnownDefaultPassword(password)) {
+    console.warn(`[auth] ${envPassword.name} is a public default value and is ignored.`);
+    password = '';
+  }
+  if (!password) {
+    password = generatePassword();
+    generated = true;
+  }
+
+  const hash = bcrypt.hashSync(password, BCRYPT_COST);
+  const created = db.transaction(() => {
+    // Re-check inside the transaction: the recovery CLI may have created a user meanwhile
+    if (db.prepare('SELECT COUNT(*) AS n FROM users').get().n > 0) return false;
+    const result = db.prepare('INSERT INTO users (username, password_hash, is_admin, must_change_password) VALUES (?, ?, 1, 1)')
+      .run(username, hash);
+    // Assign any orphaned collections to the admin
     db.prepare('UPDATE collections SET user_id = ? WHERE user_id IS NULL').run(result.lastInsertRowid);
+    return true;
+  })();
+  if (!created) return;
+
+  if (generated) {
+    printOneTimePassword('first start, admin account created', username, password);
   } else {
-    // Update admin username and password if env vars changed
-    if (existing.username !== ADMIN_USERNAME) {
-      console.log(`Updating admin username from environment: ${ADMIN_USERNAME}`);
-      db.prepare('UPDATE users SET username = ? WHERE id = ?').run(ADMIN_USERNAME, existing.id);
-    }
-    const match = await bcrypt.compare(ADMIN_PASSWORD, existing.password_hash);
-    if (!match) {
-      console.log('Updating admin password from environment...');
-      const hash = await bcrypt.hash(ADMIN_PASSWORD, 10);
-      db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, existing.id);
+    console.log(`[auth] Admin "${username}" created with the password from ${envPassword.name}. A new password is required at first sign-in.`);
+  }
+}
+
+// Runs once, at the first start of v1.1.1 on an existing database. Until v1.1.0 the env
+// password was written over the admin account at every start, and the public default was
+// admin123. A published password is replaced right away, because anyone could otherwise
+// sign in with it first and take the account. An admin still on the env password must
+// choose a new one at the next sign-in.
+function secureLegacyAdminPasswords() {
+  const envValues = [...new Set([readEnvOrFile('ADMIN_INITIAL_PASSWORD'), readEnvOrFile('ADMIN_PASSWORD')].filter(Boolean))];
+  const admins = db.prepare('SELECT id, username, password_hash FROM users WHERE is_admin = 1').all();
+  for (const admin of admins) {
+    if (KNOWN_DEFAULT_PASSWORDS.some(pw => bcrypt.compareSync(pw, admin.password_hash))) {
+      const oneTime = generatePassword();
+      // Raising token_version also ends every session someone opened with the published password
+      db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1, token_version = token_version + 1 WHERE id = ?')
+        .run(bcrypt.hashSync(oneTime, BCRYPT_COST), admin.id);
+      printOneTimePassword(`admin "${admin.username}" used a published default password, which no longer works`, admin.username, oneTime);
+    } else if (envValues.some(pw => bcrypt.compareSync(pw, admin.password_hash))) {
+      db.prepare('UPDATE users SET must_change_password = 1 WHERE id = ?').run(admin.id);
+      console.log(`[auth] Admin "${admin.username}" still uses the password from the environment. A new password is required at the next sign-in.`);
     }
   }
 }
 
-seedAdmin().catch(console.error);
+function bootstrap() {
+  const userCount = db.prepare('SELECT COUNT(*) AS n FROM users').get().n;
+  if (userCount === 0) {
+    createFirstAdmin();
+  } else {
+    const envPassword = initialAdminPassword();
+    if (envPassword.value) {
+      console.log(`[auth] ${envPassword.name} is set but ignored: ${userCount} user(s) exist. It only applies to the very first start and can be removed.`);
+    }
+    if (db.pragma('user_version', { simple: true }) < 1) secureLegacyAdminPasswords();
+  }
+  // user_version 1: the one-time password check above has been done
+  if (db.pragma('user_version', { simple: true }) < 1) db.pragma('user_version = 1');
+}
+
+bootstrap();
+
+// Compared against for unknown usernames, so response time does not reveal which usernames exist
+const DUMMY_HASH = bcrypt.hashSync(crypto.randomBytes(16).toString('hex'), BCRYPT_COST);
 
 // ─── Auth Middleware ──────────────────────────────────────────────
+// Error contract (the frontend relies on it):
+//   401 + code  the session is dead; the client signs out
+//   403 + code  signed in but not allowed (admin_required, password_change_required)
+//   anything else is a normal error and never signs anyone out
+function publicUser(user) {
+  return {
+    id: user.id,
+    username: user.username,
+    is_admin: Boolean(user.is_admin),
+    must_change_password: Boolean(user.must_change_password),
+  };
+}
+
+function issueToken(user) {
+  return jwt.sign(
+    { id: user.id, username: user.username, is_admin: Boolean(user.is_admin), tv: user.token_version },
+    JWT_SECRET,
+    { algorithm: 'HS256', expiresIn: TOKEN_LIFETIME }
+  );
+}
+
+// Routes a user with must_change_password may still call
+const PASSWORD_CHANGE_ROUTES = new Set(['/api/auth/verify', '/api/auth/change-password']);
+
 function authenticateToken(req, res, next) {
-  const authHeader = req.headers['authorization'];
-  const token = authHeader && authHeader.split(' ')[1];
+  const match = /^Bearer\s+(\S+)$/i.exec(req.headers['authorization'] || '');
+  if (!match) return sendError(res, 401, 'auth_required', 'Authentication required');
 
-  if (!token) return res.status(401).json({ error: 'Authentication required' });
+  let payload;
+  try {
+    payload = jwt.verify(match[1], JWT_SECRET, { algorithms: ['HS256'] });
+  } catch (err) {
+    if (err.name === 'TokenExpiredError') return sendError(res, 401, 'token_expired', 'Session expired');
+    return sendError(res, 401, 'token_invalid', 'Invalid token');
+  }
 
-  jwt.verify(token, JWT_SECRET, (err, payload) => {
-    if (err) return res.status(403).json({ error: 'Invalid or expired token' });
-    req.user = payload;
-    next();
-  });
+  // The database, not the token, decides who the user is and what they may do,
+  // so a deleted or demoted user loses access immediately.
+  const userId = toPositiveInt(payload && payload.id);
+  const user = userId && db.prepare('SELECT id, username, is_admin, must_change_password, token_version FROM users WHERE id = ?').get(userId);
+  if (!user) return sendError(res, 401, 'user_not_found', 'User no longer exists');
+  if ((payload.tv ?? 0) !== user.token_version) return sendError(res, 401, 'token_revoked', 'Session ended, please sign in again');
+
+  req.user = publicUser(user);
+  if (req.user.must_change_password && !PASSWORD_CHANGE_ROUTES.has(req.path)) {
+    return sendError(res, 403, 'password_change_required', 'Choose a new password first');
+  }
+  next();
 }
 
 function requireAdmin(req, res, next) {
-  if (!req.user.is_admin) return res.status(403).json({ error: 'Admin access required' });
+  if (!req.user.is_admin) return sendError(res, 403, 'admin_required', 'Admin access required');
   next();
 }
 
@@ -220,45 +389,47 @@ function ownsLink(linkId, userId) {
 }
 
 // ─── Authentication ──────────────────────────────────────────────
-app.post('/api/auth/login', async (req, res) => {
-  const { username, password } = req.body;
-  if (!username || !password) return res.status(400).json({ error: 'Username and password are required' });
+app.post('/api/auth/login', ah(async (req, res) => {
+  const { username, password } = req.body || {};
+  if (!isNonEmptyString(username, 1024) || typeof password !== 'string' || password === '' || password.length > 1024) {
+    return sendError(res, 400, 'credentials_required', 'Username and password are required');
+  }
 
   const user = db.prepare('SELECT * FROM users WHERE username = ?').get(username);
-  if (!user) return res.status(401).json({ error: 'Invalid credentials' });
+  const match = await bcrypt.compare(password, user ? user.password_hash : DUMMY_HASH);
+  if (!user || !match) return sendError(res, 401, 'invalid_credentials', 'Invalid credentials');
 
-  const match = await bcrypt.compare(password, user.password_hash);
-  if (!match) return res.status(401).json({ error: 'Invalid credentials' });
-
-  const token = jwt.sign(
-    { id: user.id, username: user.username, is_admin: Boolean(user.is_admin) },
-    JWT_SECRET,
-    { expiresIn: '7d' }
-  );
-
-  res.json({
-    token,
-    user: { id: user.id, username: user.username, is_admin: Boolean(user.is_admin) }
-  });
-});
+  res.json({ token: issueToken(user), user: publicUser(user) });
+}));
 
 app.get('/api/auth/verify', authenticateToken, (req, res) => {
   res.json({ user: req.user });
 });
 
-app.post('/api/auth/change-password', authenticateToken, async (req, res) => {
-  const { currentPassword, newPassword } = req.body;
-  if (!currentPassword || !newPassword) return res.status(400).json({ error: 'Current and new password are required' });
-  if (newPassword.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+app.post('/api/auth/change-password', authenticateToken, ah(async (req, res) => {
+  const { currentPassword, newPassword } = req.body || {};
+  if (typeof currentPassword !== 'string' || currentPassword === '' || currentPassword.length > 1024 || typeof newPassword !== 'string' || newPassword === '') {
+    return sendError(res, 400, 'password_required', 'Current and new password are required');
+  }
+  const policy = checkPasswordPolicy(newPassword, req.user.username);
+  if (policy) return sendError(res, 400, policy.code, policy.error);
 
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
-  const match = await bcrypt.compare(currentPassword, user.password_hash);
-  if (!match) return res.status(401).json({ error: 'Current password is incorrect' });
+  if (!await bcrypt.compare(currentPassword, user.password_hash)) {
+    // 400, not 401: a typo must not sign the user out
+    return sendError(res, 400, 'current_password_incorrect', 'Current password is incorrect');
+  }
+  if (await bcrypt.compare(newPassword, user.password_hash)) {
+    return sendError(res, 400, 'password_reused', 'The new password must differ from the current one');
+  }
 
-  const hash = await bcrypt.hash(newPassword, 10);
-  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, req.user.id);
-  res.json({ success: true });
-});
+  const hash = await bcrypt.hash(newPassword, BCRYPT_COST);
+  // Raising token_version signs out every other device; this one gets a fresh token below
+  db.prepare('UPDATE users SET password_hash = ?, must_change_password = 0, token_version = token_version + 1 WHERE id = ?')
+    .run(hash, user.id);
+  const updated = db.prepare('SELECT * FROM users WHERE id = ?').get(user.id);
+  res.json({ success: true, token: issueToken(updated), user: publicUser(updated) });
+}));
 
 // ─── User Preferences ────────────────────────────────────────────
 app.get('/api/auth/preferences', authenticateToken, (req, res) => {
@@ -293,70 +464,95 @@ app.put('/api/auth/preferences', authenticateToken, (req, res) => {
 });
 
 // ─── Admin: User Management ─────────────────────────────────────
+const USER_COLUMNS = 'id, username, is_admin, must_change_password, created_at';
+
 app.get('/api/admin/users', authenticateToken, requireAdmin, (req, res) => {
-  const users = db.prepare('SELECT id, username, is_admin, created_at FROM users ORDER BY created_at').all();
+  const users = db.prepare(`SELECT ${USER_COLUMNS} FROM users ORDER BY created_at`).all();
   res.json(users);
 });
 
-app.post('/api/admin/users', authenticateToken, requireAdmin, async (req, res) => {
-  const { username, password, is_admin } = req.body;
-  if (!username || !password) return res.status(400).json({ error: 'Username and password are required' });
-  if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+app.post('/api/admin/users', authenticateToken, requireAdmin, ah(async (req, res) => {
+  const { username, password, is_admin, must_change_password } = req.body || {};
+  if (!isNonEmptyString(username, USERNAME_MAX)) return sendError(res, 400, 'invalid_username', `Username is required (max ${USERNAME_MAX} characters)`);
+  if (!isOptionalBool(is_admin) || !isOptionalBool(must_change_password)) return sendError(res, 400, 'invalid_input', 'Invalid input');
+  const policy = checkPasswordPolicy(password, username);
+  if (policy) return sendError(res, 400, policy.code, policy.error);
 
   const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(username);
-  if (existing) return res.status(409).json({ error: 'Username already exists' });
+  if (existing) return sendError(res, 409, 'username_taken', 'Username already exists');
 
-  const hash = await bcrypt.hash(password, 10);
-  const result = db.prepare('INSERT INTO users (username, password_hash, is_admin) VALUES (?, ?, ?)')
-    .run(username, hash, is_admin ? 1 : 0);
+  const hash = await bcrypt.hash(password, BCRYPT_COST);
+  // The admin picks a temporary password; by default the user chooses their own at first sign-in
+  const result = db.prepare('INSERT INTO users (username, password_hash, is_admin, must_change_password) VALUES (?, ?, ?, ?)')
+    .run(username, hash, is_admin ? 1 : 0, must_change_password === false ? 0 : 1);
 
-  const user = db.prepare('SELECT id, username, is_admin, created_at FROM users WHERE id = ?').get(result.lastInsertRowid);
+  const user = db.prepare(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`).get(result.lastInsertRowid);
   res.status(201).json(user);
-});
+}));
 
-app.put('/api/admin/users/:id', authenticateToken, requireAdmin, async (req, res) => {
-  const { username, password, is_admin } = req.body;
-  const userId = parseInt(req.params.id);
+app.put('/api/admin/users/:id', authenticateToken, requireAdmin, ah(async (req, res) => {
+  const userId = toPositiveInt(req.params.id);
+  if (!userId) return sendError(res, 404, 'user_not_found', 'User not found');
+  const { username, password, is_admin } = req.body || {};
 
   const user = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
-  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (!user) return sendError(res, 404, 'user_not_found', 'User not found');
 
-  // Prevent removing own admin privileges
-  if (userId === req.user.id && is_admin === false) {
-    return res.status(400).json({ error: 'Cannot remove your own admin privileges' });
+  // Validate everything before writing anything, so an update never half-applies.
+  // The limit applies to a new name only, so older long names can still be edited.
+  if (username !== undefined && username !== user.username && !isNonEmptyString(username, USERNAME_MAX)) {
+    return sendError(res, 400, 'invalid_username', `Username is required (max ${USERNAME_MAX} characters)`);
   }
+  if (!isOptionalBool(is_admin)) return sendError(res, 400, 'invalid_input', 'Invalid input');
+  if (password !== undefined && password !== null && typeof password !== 'string') return sendError(res, 400, 'invalid_input', 'Invalid input');
 
+  if (userId === req.user.id && is_admin === false) {
+    return sendError(res, 400, 'cannot_demote_self', 'Cannot remove your own admin privileges');
+  }
+  if (password && userId === req.user.id) {
+    return sendError(res, 400, 'use_change_password', 'Use Change password for your own account');
+  }
+  if (password) {
+    const policy = checkPasswordPolicy(password, username || user.username);
+    if (policy) return sendError(res, 400, policy.code, policy.error);
+  }
   if (username && username !== user.username) {
     const dup = db.prepare('SELECT id FROM users WHERE username = ? AND id != ?').get(username, userId);
-    if (dup) return res.status(409).json({ error: 'Username already exists' });
-    db.prepare('UPDATE users SET username = ? WHERE id = ?').run(username, userId);
+    if (dup) return sendError(res, 409, 'username_taken', 'Username already exists');
   }
 
-  if (password) {
-    if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
-    const hash = await bcrypt.hash(password, 10);
-    db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(hash, userId);
-  }
+  const hash = password ? await bcrypt.hash(password, BCRYPT_COST) : null;
 
-  if (typeof is_admin === 'boolean') {
-    db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(is_admin ? 1 : 0, userId);
-  }
+  db.transaction(() => {
+    if (username && username !== user.username) {
+      db.prepare('UPDATE users SET username = ? WHERE id = ?').run(username, userId);
+    }
+    if (hash) {
+      // A password set by an admin is temporary, and it signs the user out everywhere
+      db.prepare('UPDATE users SET password_hash = ?, must_change_password = 1, token_version = token_version + 1 WHERE id = ?')
+        .run(hash, userId);
+    }
+    if (typeof is_admin === 'boolean') {
+      db.prepare('UPDATE users SET is_admin = ? WHERE id = ?').run(is_admin ? 1 : 0, userId);
+    }
+  })();
 
-  const updated = db.prepare('SELECT id, username, is_admin, created_at FROM users WHERE id = ?').get(userId);
+  const updated = db.prepare(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`).get(userId);
   res.json(updated);
-});
+}));
 
 app.delete('/api/admin/users/:id', authenticateToken, requireAdmin, (req, res) => {
-  const userId = parseInt(req.params.id);
+  const userId = toPositiveInt(req.params.id);
+  if (!userId) return sendError(res, 404, 'user_not_found', 'User not found');
 
-  if (userId === req.user.id) return res.status(400).json({ error: 'Cannot delete your own account' });
+  if (userId === req.user.id) return sendError(res, 400, 'cannot_delete_self', 'Cannot delete your own account');
 
   const user = db.prepare('SELECT is_admin FROM users WHERE id = ?').get(userId);
-  if (!user) return res.status(404).json({ error: 'User not found' });
+  if (!user) return sendError(res, 404, 'user_not_found', 'User not found');
 
   if (user.is_admin) {
     const adminCount = db.prepare('SELECT COUNT(*) as count FROM users WHERE is_admin = 1').get();
-    if (adminCount.count <= 1) return res.status(400).json({ error: 'Cannot delete the last admin' });
+    if (adminCount.count <= 1) return sendError(res, 409, 'last_admin', 'Cannot delete the last admin');
   }
 
   db.prepare('DELETE FROM users WHERE id = ?').run(userId);
@@ -370,8 +566,9 @@ app.get('/api/collections', authenticateToken, (req, res) => {
 });
 
 app.post('/api/collections', authenticateToken, (req, res) => {
-  const { name, icon } = req.body;
-  if (!name) return res.status(400).json({ error: 'name is required' });
+  const { name, icon } = req.body || {};
+  if (!isNonEmptyString(name, NAME_MAX)) return sendError(res, 400, 'invalid_name', 'name is required');
+  if (!isOptionalString(icon, NAME_MAX)) return sendError(res, 400, 'invalid_input', 'Invalid input');
 
   const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS next FROM collections WHERE user_id = ?').get(req.user.id);
   const result = db.prepare('INSERT INTO collections (name, icon, sort_order, user_id) VALUES (?, ?, ?, ?)')
@@ -383,7 +580,10 @@ app.post('/api/collections', authenticateToken, (req, res) => {
 app.put('/api/collections/:id', authenticateToken, (req, res) => {
   if (!ownsCollection(req.params.id, req.user.id)) return res.status(404).json({ error: 'Not found' });
 
-  const { name, icon, sort_order } = req.body;
+  const { name, icon, sort_order } = req.body || {};
+  if ((name !== undefined && name !== null && !isNonEmptyString(name, NAME_MAX)) || !isOptionalString(icon, NAME_MAX) || !isOptionalInt(sort_order)) {
+    return sendError(res, 400, 'invalid_input', 'Invalid input');
+  }
   db.prepare('UPDATE collections SET name = COALESCE(?, name), icon = COALESCE(?, icon), sort_order = COALESCE(?, sort_order) WHERE id = ?')
     .run(name, icon, sort_order, req.params.id);
   const collection = db.prepare('SELECT * FROM collections WHERE id = ?').get(req.params.id);
@@ -407,8 +607,8 @@ app.get('/api/collections/:collectionId/sections', authenticateToken, (req, res)
 app.post('/api/collections/:collectionId/sections', authenticateToken, (req, res) => {
   if (!ownsCollection(req.params.collectionId, req.user.id)) return res.status(404).json({ error: 'Not found' });
 
-  const { name } = req.body;
-  if (!name) return res.status(400).json({ error: 'name is required' });
+  const { name } = req.body || {};
+  if (!isNonEmptyString(name, NAME_MAX)) return sendError(res, 400, 'invalid_name', 'name is required');
 
   const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS next FROM sections WHERE collection_id = ?').get(req.params.collectionId);
   const result = db.prepare('INSERT INTO sections (collection_id, name, sort_order) VALUES (?, ?, ?)').run(req.params.collectionId, name, maxOrder.next);
@@ -419,7 +619,10 @@ app.post('/api/collections/:collectionId/sections', authenticateToken, (req, res
 app.put('/api/sections/:id', authenticateToken, (req, res) => {
   if (!ownsSection(req.params.id, req.user.id)) return res.status(404).json({ error: 'Not found' });
 
-  const { name, sort_order } = req.body;
+  const { name, sort_order } = req.body || {};
+  if ((name !== undefined && name !== null && !isNonEmptyString(name, NAME_MAX)) || !isOptionalInt(sort_order)) {
+    return sendError(res, 400, 'invalid_input', 'Invalid input');
+  }
   db.prepare('UPDATE sections SET name = COALESCE(?, name), sort_order = COALESCE(?, sort_order) WHERE id = ?')
     .run(name, sort_order, req.params.id);
   const section = db.prepare('SELECT * FROM sections WHERE id = ?').get(req.params.id);
@@ -436,8 +639,10 @@ app.delete('/api/sections/:id', authenticateToken, (req, res) => {
 app.put('/api/collections/:collectionId/sections/reorder', authenticateToken, (req, res) => {
   if (!ownsCollection(req.params.collectionId, req.user.id)) return res.status(404).json({ error: 'Not found' });
 
-  const { order } = req.body;
-  if (!Array.isArray(order)) return res.status(400).json({ error: 'order must be an array' });
+  const { order } = req.body || {};
+  if (!Array.isArray(order) || !order.every(id => toPositiveInt(id))) {
+    return sendError(res, 400, 'invalid_order', 'order must be an array of ids');
+  }
 
   const update = db.prepare('UPDATE sections SET sort_order = ? WHERE id = ? AND collection_id = ?');
   db.transaction(() => {
@@ -540,43 +745,55 @@ app.get('/api/sections/:sectionId/links', authenticateToken, (req, res) => {
   res.json(links);
 });
 
-app.post('/api/sections/:sectionId/links', authenticateToken, async (req, res) => {
+app.post('/api/sections/:sectionId/links', authenticateToken, ah(async (req, res) => {
   if (!ownsSection(req.params.sectionId, req.user.id)) return res.status(404).json({ error: 'Not found' });
 
-  const { title, url, favicon } = req.body;
-  if (!title || !url) return res.status(400).json({ error: 'title and url are required' });
+  const { title, url, favicon } = req.body || {};
+  if (!isNonEmptyString(title) || !isNonEmptyString(url)) return sendError(res, 400, 'invalid_input', 'title and url are required');
+  if (!isOptionalString(favicon)) return sendError(res, 400, 'invalid_input', 'Invalid input');
 
   const faviconUrl = favicon || await fetchFavicon(url);
   const maxOrder = db.prepare('SELECT COALESCE(MAX(sort_order), -1) + 1 AS next FROM links WHERE section_id = ?').get(req.params.sectionId);
   const result = db.prepare('INSERT INTO links (section_id, title, url, favicon, sort_order) VALUES (?, ?, ?, ?, ?)').run(req.params.sectionId, title, url, faviconUrl, maxOrder.next);
   const link = db.prepare('SELECT * FROM links WHERE id = ?').get(result.lastInsertRowid);
   res.status(201).json(link);
-});
+}));
 
-app.put('/api/links/:id', authenticateToken, async (req, res) => {
+app.put('/api/links/:id', authenticateToken, ah(async (req, res) => {
   if (!ownsLink(req.params.id, req.user.id)) return res.status(404).json({ error: 'Not found' });
 
-  const { title, url, favicon, sort_order, section_id } = req.body;
+  const { title, url, favicon, sort_order, section_id } = req.body || {};
+  if ((title !== undefined && title !== null && !isNonEmptyString(title)) ||
+      (url !== undefined && url !== null && !isNonEmptyString(url)) ||
+      !isOptionalString(favicon) || !isOptionalInt(sort_order)) {
+    return sendError(res, 400, 'invalid_input', 'Invalid input');
+  }
 
-  if (section_id && !ownsSection(section_id, req.user.id)) {
-    return res.status(403).json({ error: 'Forbidden' });
+  let targetSectionId = null;
+  if (section_id !== undefined && section_id !== null) {
+    targetSectionId = toPositiveInt(section_id);
+    if (!targetSectionId) return sendError(res, 400, 'invalid_section_id', 'section_id must be a positive integer');
+    // 404, not 403: the section was probably deleted in another tab, and a 403 used to sign the user out
+    if (!ownsSection(targetSectionId, req.user.id)) return sendError(res, 404, 'section_not_found', 'Section not found');
   }
 
   // Non-empty favicon string → custom uploaded icon, keep as-is
-  // Empty string or missing → re-fetch for the (new) URL
-  let newFavicon;
+  // Empty string, or a URL without a favicon → re-fetch for the (new) URL
+  // Neither (e.g. a move to another section) → keep the stored favicon
+  let newFavicon = null;
   if (favicon) {
     newFavicon = favicon;
-  } else {
+  } else if (favicon === '' || url) {
     const existing = db.prepare('SELECT url FROM links WHERE id = ?').get(req.params.id);
     newFavicon = await fetchFavicon(url || existing?.url);
   }
 
   db.prepare('UPDATE links SET title = COALESCE(?, title), url = COALESCE(?, url), favicon = COALESCE(?, favicon), sort_order = COALESCE(?, sort_order), section_id = COALESCE(?, section_id) WHERE id = ?')
-    .run(title, url, newFavicon, sort_order, section_id ?? null, req.params.id);
+    .run(title ?? null, url ?? null, newFavicon, sort_order ?? null, targetSectionId, req.params.id);
   const link = db.prepare('SELECT * FROM links WHERE id = ?').get(req.params.id);
+  if (!link) return sendError(res, 404, 'not_found', 'Not found');
   res.json(link);
-});
+}));
 
 app.delete('/api/links/:id', authenticateToken, (req, res) => {
   if (!ownsLink(req.params.id, req.user.id)) return res.status(404).json({ error: 'Not found' });
@@ -588,8 +805,10 @@ app.delete('/api/links/:id', authenticateToken, (req, res) => {
 app.put('/api/sections/:sectionId/links/reorder', authenticateToken, (req, res) => {
   if (!ownsSection(req.params.sectionId, req.user.id)) return res.status(404).json({ error: 'Not found' });
 
-  const { order } = req.body;
-  if (!Array.isArray(order)) return res.status(400).json({ error: 'order must be an array' });
+  const { order } = req.body || {};
+  if (!Array.isArray(order) || !order.every(id => toPositiveInt(id))) {
+    return sendError(res, 400, 'invalid_order', 'order must be an array of ids');
+  }
 
   const update = db.prepare('UPDATE links SET sort_order = ? WHERE id = ? AND section_id = ?');
   db.transaction(() => {
@@ -618,7 +837,7 @@ app.get('/api/dashboard/:collectionId', authenticateToken, (req, res) => {
 
 // ─── Search ───────────────────────────────────────────────────────
 app.get('/api/search', authenticateToken, (req, res) => {
-  const q = (req.query.q || '').trim();
+  const q = typeof req.query.q === 'string' ? req.query.q.trim().slice(0, 200) : '';
   if (q.length < 2) return res.json([]);
 
   const pattern = `%${q}%`;
@@ -910,7 +1129,37 @@ app.get('/api/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
 });
 
+// Unknown API routes get JSON, not Express's HTML page
+app.use('/api', (req, res) => sendError(res, 404, 'not_found', 'Not found'));
+
+// Last resort: every error becomes a JSON answer instead of a crash or an HTML stack trace
+app.use((err, req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err.type === 'entity.parse.failed') return sendError(res, 400, 'invalid_json', 'Request body is not valid JSON');
+  if (err.type === 'entity.too.large') return sendError(res, 413, 'payload_too_large', 'Request body too large');
+  // Other client errors raised by Express or body-parser (bad URL encoding, unsupported charset, aborted body)
+  const status = err.status || err.statusCode;
+  if (status >= 400 && status < 500) return sendError(res, status, 'bad_request', err.expose && err.message ? err.message : 'Bad request');
+  console.error(`Error in ${req.method} ${req.path}:`, err);
+  sendError(res, 500, 'internal_error', 'Internal server error');
+});
+
+// A promise that slips past the handlers above is logged instead of killing the process
+process.on('unhandledRejection', err => console.error('Unhandled rejection:', err));
+
 // ─── Start ────────────────────────────────────────────────────────
-app.listen(PORT, '0.0.0.0', () => {
+const server = app.listen(PORT, '0.0.0.0', () => {
   console.log(`ctrltab API running on port ${PORT}`);
 });
+
+// Stop quickly and cleanly on `docker stop`: finish open requests, close the database
+function shutdown(signal) {
+  console.log(`${signal} received, shutting down`);
+  server.close(() => {
+    db.close();
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 5000).unref();
+}
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

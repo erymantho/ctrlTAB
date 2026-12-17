@@ -29,8 +29,14 @@ loginForm.addEventListener('submit', async (e) => {
         });
 
         if (!response.ok) {
+            // A 5xx comes from nginx or the service worker while the API is down or the device is offline
+            if (response.status >= 500 || response.headers.get('X-Ctrltab-Offline') === '1') {
+                throw new Error(t('error.network'));
+            }
             const err = await response.json().catch(() => ({}));
-            throw new Error(err.error || t('error.login_failed'));
+            // Prefer the translated text for a known error code
+            const key = err.code ? `error.${err.code}` : null;
+            throw new Error((key && t(key) !== key && t(key)) || err.error || t('error.login_failed'));
         }
 
         const data = await response.json();
@@ -38,7 +44,8 @@ loginForm.addEventListener('submit', async (e) => {
         localStorage.setItem('ctrltab-user', JSON.stringify(data.user));
         window.location.href = '/';
     } catch (err) {
-        showError(err.message);
+        // fetch() itself failing means the server could not be reached
+        showError(err instanceof TypeError ? t('error.network') : err.message);
     }
 });
 

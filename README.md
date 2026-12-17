@@ -4,7 +4,7 @@
 
 A lightweight, self-hosted bookmark and link manager to organize your links into collections and sections. Built for nerds who want full control over their bookmarks without relying on browser extensions or third-party services.
 
-![Version](https://img.shields.io/badge/version-1.1.0-brightgreen)
+![Version](https://img.shields.io/badge/version-1.1.1-brightgreen)
 ![Docker](https://img.shields.io/badge/Docker-ready-blue?logo=docker)
 ![Node.js](https://img.shields.io/badge/Node.js-20-green?logo=node.js)
 ![SQLite](https://img.shields.io/badge/SQLite-database-003B57?logo=sqlite)
@@ -48,29 +48,56 @@ git clone https://github.com/erymantho/ctrlTAB.git
 cd ctrlTAB
 ```
 
-**2. Generate a JWT secret**
+**2. Create a `.env` file with an initial admin password**
 
 ```bash
-openssl rand -hex 32
+umask 077
+[ -e .env ] || printf 'ADMIN_USERNAME=admin\nADMIN_INITIAL_PASSWORD=%s\n' "$(openssl rand -base64 18 | tr '+/' '-_')" > .env
+grep '^ADMIN_INITIAL_PASSWORD=' .env
 ```
 
-**3. Set your credentials**
+The last line shows the password. It is only used for the very first sign-in.
 
-```bash
-export JWT_SECRET="your-generated-secret"
-export ADMIN_USERNAME="admin"
-export ADMIN_PASSWORD="your-secure-password"
-```
+You can also skip this step. ctrlTAB then creates the admin with a random one-time password and prints it once in its log: `docker compose logs api | grep ONE-TIME`.
 
-**4. Start the stack**
+**3. Start the stack**
 
 ```bash
 docker compose up -d
 ```
 
-ctrlTAB is now available at `http://localhost:8090`. Log in with your admin credentials.
+**4. Sign in**
+
+Open `http://localhost:8090` and sign in as `admin` with the initial password. ctrlTAB asks you to choose your own password straight away. After that the initial password does nothing, and you can remove it from `.env`.
+
+There is no JWT secret to set: ctrlTAB generates one at the first start and keeps it in the data volume.
 
 > **Note:** The default port is `8090`. You can change it in `docker-compose.yml` under the `web` service.
+
+### Forgot your password?
+
+```bash
+docker compose exec api node cli.js reset-password admin
+```
+
+This prints a one-time password and signs that user out on every device. At the next sign-in ctrlTAB asks for a new password. Other commands: `list-users` and `promote <user>` (gives a user admin rights). When the stack is down, use `docker compose run --rm api node cli.js ...`.
+
+### Upgrading
+
+```bash
+git pull
+docker compose up -d --build
+```
+
+`--build` matters: the API and the nginx config are built into the images, so without it only the frontend changes.
+
+Notes for upgrading from 1.1.0 or older:
+
+- The admin password is no longer reset from the environment at every start. `ADMIN_PASSWORD` now only sets the initial password of a new installation.
+- An admin account that still uses the password from `ADMIN_PASSWORD` must choose a new password at the next sign-in.
+- An admin account that still uses a published default password such as `admin123` gets a new one-time password at the first start, because anyone could otherwise sign in with the old one first. Find it with `docker compose logs api | grep ONE-TIME`, or create a new one with `docker compose exec api node cli.js reset-password admin`.
+- A `JWT_SECRET` of 32 characters or more keeps working and is copied into the data volume, so you can remove it afterwards. A public default value (such as `please-change-this-secret`) or a shorter value is ignored and replaced by a generated secret. Everyone then signs in once more.
+- Put your settings in `.env` instead of `export`ing them, so a new shell cannot silently drop them.
 
 ---
 
@@ -78,10 +105,13 @@ ctrlTAB is now available at `http://localhost:8090`. Log in with your admin cred
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `JWT_SECRET` | `please-change-this-secret` | Secret key for JWT signing — **always change in production** |
-| `ADMIN_USERNAME` | `admin` | Initial admin username |
-| `ADMIN_PASSWORD` | `admin123` | Initial admin password |
+| `ADMIN_USERNAME` | `admin` | Username of the first admin. Only used at the very first start, when there are no users yet |
+| `ADMIN_INITIAL_PASSWORD` | random, printed once in the log | Password for the first sign-in. Only used at the very first start; the admin must change it when signing in |
+| `ADMIN_PASSWORD` | | Older name for `ADMIN_INITIAL_PASSWORD`, read the same way |
+| `JWT_SECRET` | generated and kept in the data volume | Optional. Must be at least 32 characters; public default values are ignored |
 | `DB_PATH` | `/app/data/ctrltab.db` | Path to SQLite database file |
+
+`JWT_SECRET` and `ADMIN_INITIAL_PASSWORD` can also be read from a file (Docker secrets) with `JWT_SECRET_FILE` and `ADMIN_INITIAL_PASSWORD_FILE`.
 
 ---
 
@@ -124,6 +154,7 @@ ctrlTAB is now available at `http://localhost:8090`. Log in with your admin cred
 - [ ] Tags and filtering
 - [ ] Browser extension for quick saving
 - [x] Focus-on-type search (type anywhere to instantly focus the search bar)
+- [x] Random initial admin password, forced password change at first sign-in, recovery CLI
 - [ ] More keyboard shortcuts
 
 ---

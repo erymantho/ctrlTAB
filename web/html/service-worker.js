@@ -1,4 +1,4 @@
-const CACHE_VERSION = 'ctrltab-v5';
+const CACHE_VERSION = 'ctrltab-v6';
 const STATIC_ASSETS = [
     '/',
     '/index.html',
@@ -7,8 +7,10 @@ const STATIC_ASSETS = [
     '/app.js',
     '/manifest.json',
     '/icons/favicon.svg',
-    '/icons/icon-192.png',
-    '/icons/icon-512.png'
+    '/icons/ctrltab-logo.png',
+    '/themes/oled/oled.css',
+    '/themes/cyberpunk/cyberpunk.css',
+    '/themes/batman/batman.css'
 ];
 
 // Install: cache static assets
@@ -32,36 +34,46 @@ self.addEventListener('activate', event => {
     );
 });
 
-// Fetch: network-only for API (user-specific data), cache-first for static assets
-self.addEventListener('fetch', event => {
-    const url = new URL(event.request.url);
+// Answer for API calls while the network is down. The header tells the app that this
+// is not the server speaking, so it never treats it as a signed-out session.
+function offlineApiResponse() {
+    return new Response(
+        JSON.stringify({ error: 'You are offline', code: 'offline' }),
+        { status: 503, headers: { 'Content-Type': 'application/json', 'X-Ctrltab-Offline': '1' } }
+    );
+}
 
-    // Never cache login page or login.js
-    if (url.pathname === '/login.html' || url.pathname === '/login.js') {
-        event.respondWith(fetch(event.request));
+// Fetch: network-only for the API (user-specific data), network-first for static assets
+self.addEventListener('fetch', event => {
+    const request = event.request;
+    const url = new URL(request.url);
+
+    // Only this site's own files; favicons and fonts from other sites go straight to the network
+    if (url.origin !== self.location.origin) return;
+
+    if (url.pathname.startsWith('/api/')) {
+        // A full page load of an API URL is left to the browser
+        if (request.mode === 'navigate') return;
+        event.respondWith(fetch(request).catch(offlineApiResponse));
         return;
     }
 
-    if (url.pathname.startsWith('/api/')) {
-        // Network-only for API calls (contains user-specific data)
-        event.respondWith(
-            fetch(event.request).catch(() =>
-                new Response(
-                    JSON.stringify({ error: 'You are offline' }),
-                    { status: 503, headers: { 'Content-Type': 'application/json' } }
-                )
-            )
-        );
-    } else {
-        // Network-first for static assets: always fetch latest, fall back to cache if offline
-        event.respondWith(
-            fetch(event.request)
-                .then(response => {
+    if (request.method !== 'GET') return;
+
+    // Never cache login page or login.js
+    if (url.pathname === '/login.html' || url.pathname === '/login.js') return;
+
+    // Always fetch the latest, fall back to the cache when offline. Only real successes are
+    // cached, so an error page during a deploy never replaces the cached app.
+    event.respondWith(
+        fetch(request)
+            .then(response => {
+                if (response.ok && response.type === 'basic') {
                     const clone = response.clone();
-                    caches.open(CACHE_VERSION).then(cache => cache.put(event.request, clone));
-                    return response;
-                })
-                .catch(() => caches.match(event.request))
-        );
-    }
+                    caches.open(CACHE_VERSION).then(cache => cache.put(request, clone));
+                }
+                return response;
+            })
+            .catch(() => caches.match(request).then(cached => cached || Response.error()))
+    );
 });

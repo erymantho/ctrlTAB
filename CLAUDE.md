@@ -9,11 +9,14 @@ Self-hosted link manager. Users organize URLs into **Collections → Sections �
 ```
 CtrlTab/
 ├── api/              Node.js + Express + better-sqlite3 (internal port 3000)
-│   ├── server.js     Single backend file — all routes, DB setup, auth
+│   ├── server.js     All routes, auth middleware, secret loading, first-start bootstrap
+│   ├── db.js         Opens SQLite, creates tables, runs column migrations (shared with cli.js)
+│   ├── passwords.js  Password policy, bcrypt cost, one-time password generator (shared with cli.js)
+│   ├── cli.js        Recovery CLI: list-users, reset-password, promote
 │   └── Dockerfile
 ├── web/
 │   ├── html/         Vanilla JS frontend (no framework, no build step)
-│   │   ├── app.js         All frontend logic (~1800 lines)
+│   │   ├── app.js         All frontend logic (~2400 lines)
 │   │   ├── i18n.js        Translations (EN/NL/ES) + t() helper
 │   │   ├── style.css      Main stylesheet + light/dark theme variables
 │   │   ├── index.html     App shell + inline flash-prevention script
@@ -28,7 +31,7 @@ CtrlTab/
 └── docker-compose.yml
 ```
 
-**Docker Compose:** two containers — `ctrltab-api` (Node) and `ctrltab-web` (Nginx reverse proxy). Frontend exposed on port 8090. Volume `ctrltab-data` for SQLite + uploads.
+**Docker Compose:** two containers — `ctrltab-api` (Node, `init: true`) and `ctrltab-web` (Nginx reverse proxy). Frontend exposed on port 8090. Volume `ctrltab-data` for SQLite, uploads and the generated JWT secret (`jwt-secret`).
 
 ---
 
@@ -38,7 +41,7 @@ File: `/app/data/ctrltab.db`
 Uploads dir: `/app/data/uploads/`
 
 ```sql
-users        (id, username, password_hash, is_admin, preferences JSON, created_at)
+users        (id, username, password_hash, is_admin, preferences JSON, must_change_password, token_version, created_at)
 collections  (id, name, icon, sort_order, user_id → users, created_at)
 sections     (id, collection_id → collections, name, sort_order, created_at)
 links        (id, section_id → sections, title, url, favicon, sort_order, created_at)
@@ -51,18 +54,29 @@ links        (id, section_id → sections, title, url, favicon, sort_order, crea
 
 Cascading deletes: deleting a collection removes its sections and links.
 
+- `must_change_password` (0/1): the user must choose a new password before any other API call works. Set for the first admin, for users created by an admin, after an admin sets a password, after `cli.js reset-password`, and at boot for admins still on the env password or `admin123`.
+- `token_version`: raised on every password change or reset. Tokens carry it as `tv`; a token with an older value gets 401 `token_revoked`.
+- Columns are added in `db.js` `migrate()` with `PRAGMA table_info` checks.
+- `PRAGMA user_version` 1 = the one-time v1.1.1 upgrade check has run (`secureLegacyAdminPasswords()` in `server.js`: admins on a published default password get a random one-time password; admins on the env password get `must_change_password`). Future schema migrations continue from 1.
+
 ---
 
 ## API Endpoints (`api/server.js`)
 
-All routes except `/api/auth/login` and `/api/health` require a JWT Bearer token.
+All routes except `/api/auth/login` and `/api/health` require a JWT Bearer token. `authenticateToken` verifies the token (HS256 only), then loads the user from the database on every request: `is_admin` and existence come from the database, not the token.
+
+**Error contract** (the frontend depends on it): every error is `{ error, code }`.
+- `401` only for a dead session: `auth_required`, `token_invalid`, `token_expired`, `token_revoked`, `user_not_found`. The frontend signs out only on these.
+- `403` for signed in but not allowed: `admin_required`, `password_change_required` (only `/api/auth/verify` and `/api/auth/change-password` are allowed while `must_change_password` is set).
+- `400` for bad input (e.g. `current_password_incorrect`, `password_too_short`, `password_too_long`, `password_same_as_username`, `password_too_common`, `password_reused`, `invalid_section_id`, `invalid_input`, `invalid_json`), `404` for missing things (`section_not_found`, `user_not_found`, `not_found`), `409` for `username_taken` / `last_admin`, `500` `internal_error`.
+- Async routes are wrapped in `ah()` so a rejected promise reaches the JSON error middleware instead of crashing Node.
 
 ### Auth
 | Method | Route | Description |
 |--------|-------|-------------|
-| POST | `/api/auth/login` | Login → `{ token, user }` |
-| GET | `/api/auth/verify` | Validate token |
-| POST | `/api/auth/change-password` | Change password |
+| POST | `/api/auth/login` | Login → `{ token, user }` (`user.must_change_password`) |
+| GET | `/api/auth/verify` | Validate token → `{ user }` from the database |
+| POST | `/api/auth/change-password` | `{ currentPassword, newPassword }` → `{ success, token, user }`; signs out other devices, clears `must_change_password` |
 | GET | `/api/auth/preferences` | Get user preferences |
 | PUT | `/api/auth/preferences` | `{ accentColor, backgroundImage, backgroundDim, backgroundVideo }` |
 
@@ -159,7 +173,11 @@ let _colHoverTimer, _colHoverCtrl;
 | `applyTwoColLayout(enabled)` | Toggles class `two-col-layout` on `<html>` |
 | `toggleTwoColLayout(checked)` | Saves preference to localStorage + calls `applyTwoColLayout` |
 | `loadUserPreferences()` | Fetches prefs from API, caches in localStorage |
-| `apiRequest(path, options)` | Fetch wrapper with JWT Authorization header |
+| `apiFetch(path, options)` | Fetch wrapper: Authorization header, JSON Content-Type for string bodies (not FormData), timeout (`options.timeout`, default 15 s). Signs out only on a dead-session 401; shows the forced password modal on 403 `password_change_required` (both return a never-settling promise); throws `ApiError {status, code}` otherwise |
+| `apiRequest(path, options)` | `apiFetch` + JSON parsing; throws if a 200 is not JSON |
+| `apiErrorMessage(err, fallbackKey)` | Translated `error.<code>` text if it exists, else the server message |
+| `checkAuth()` | Verifies the session at page load; on network errors/5xx keeps the token, shows `#connectionBanner` and retries (1/2/5/15/30 s, `online`, `visibilitychange`) |
+| `showForcedPasswordChange()` | Locked modal (`_modalLocked`) that only a password change or Logout can leave |
 | `handleSearchInput(value)` | Debounced input handler — shows/hides clear button, calls `performSearch` |
 | `performSearch(q)` | Calls `GET /api/search?q=...` with stale-request guard |
 | `renderSearchResults(q, results)` | Sets `currentView='search'`, renders link cards with breadcrumbs |
@@ -229,10 +247,17 @@ Themes are applied via the `data-theme` attribute on `<html>`. Light theme = no 
 
 ## Auth Flow
 
-1. Login via `POST /api/auth/login` → JWT token (valid 7 days)
+1. Login via `POST /api/auth/login` → JWT token (valid 7 days, payload `{ id, username, is_admin, tv }`)
 2. Token stored in `localStorage` as `ctrltab-token`
-3. All API calls send `Authorization: Bearer <token>`
-4. On 401/403 response → redirect to `/login.html`
+3. All API calls go through `apiFetch` and send `Authorization: Bearer <token>`
+4. Only a 401 with a dead-session code (see the error contract) → clear token, redirect to `/login.html`. Network errors, 5xx and the service worker's offline answer never sign out.
+5. If `user.must_change_password` (from verify) or a 403 `password_change_required` → locked "Choose a new password" modal; after the change the new token from the response replaces the old one and the page reloads.
+
+**First start:** `bootstrap()` in `server.js` runs synchronously before `listen`. Only when the users table is empty does it create the admin (`ADMIN_USERNAME`, password from `ADMIN_INITIAL_PASSWORD` / `ADMIN_PASSWORD`, or a random one-time password printed once to the log), always with `must_change_password = 1`. It never changes an existing account.
+
+**JWT secret:** `loadJwtSecret()` uses `JWT_SECRET_FILE`/`JWT_SECRET` if it is not a public default and at least 32 characters (and copies it to `/app/data/jwt-secret`), else that file, else generates one. Logs `[auth] JWT secret source=env|file|generated fingerprint=<8 hex>`. There is no hard-coded fallback.
+
+**Recovery CLI:** `docker compose exec api node cli.js list-users | reset-password <user> | promote <user>`. `reset-password` prints a one-time password to stdout only, sets `must_change_password` and raises `token_version`.
 
 ---
 
@@ -240,12 +265,13 @@ Themes are applied via the `data-theme` attribute on `<html>`. Light theme = no 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `JWT_SECRET` | `please-change-this-secret` | Always change in production |
-| `ADMIN_USERNAME` | `admin` | Initial admin username |
-| `ADMIN_PASSWORD` | `admin123` | Initial admin password |
+| `JWT_SECRET` (`_FILE`) | generated, kept in `/app/data/jwt-secret` | Optional; ignored if a public default or < 32 chars |
+| `ADMIN_USERNAME` | `admin` | First admin's username, used only on an empty database |
+| `ADMIN_INITIAL_PASSWORD` (`_FILE`) | random, printed once to the log | First admin's password, used only on an empty database; must be changed at first sign-in |
+| `ADMIN_PASSWORD` | | Older name for `ADMIN_INITIAL_PASSWORD` |
 | `DB_PATH` | `/app/data/ctrltab.db` | SQLite database path |
 
-Admin credentials are checked and updated on every startup if env vars have changed.
+The env never changes an existing account. At later starts a set initial password is logged as ignored.
 
 ---
 
@@ -253,7 +279,8 @@ Admin credentials are checked and updated on every startup if env vars have chan
 
 - **No build step** — changes to `/web/html/` are immediately visible via the `volumes` mount in docker-compose
 - **API changes** require a container restart (`docker compose restart api`)
-- **Service worker** uses network-first for static assets, network-only for `/api/`
+- **Service worker** (`ctrltab-v6`) handles same-origin requests only: network-first for static assets (caches only `ok` + `basic` responses), network-only for `/api/` with a 503 `X-Ctrltab-Offline: 1` answer when offline. Bump `CACHE_VERSION` when the precache list changes.
+- **nginx** config (`web/nginx.conf`) is copied as a template to `/etc/nginx/templates/`; with `NGINX_ENTRYPOINT_LOCAL_RESOLVERS=1` the entrypoint fills in `${NGINX_LOCAL_RESOLVERS}`. It re-resolves the `api` container every 10 s (variable `proxy_pass`). `client_max_body_size 11m`; the API enforces per-route limits. nginx config changes need `docker compose up -d --build`.
 - **Ownership checks** in the API: every route verifies the logged-in user owns the collection/section/link via helper functions `ownsCollection`, `ownsSection`, `ownsLink`
 - **`sort_order`** is used for ordering; reorder endpoints save the new order as integer indices
 - **Keyboard shortcuts:** `/` focuses the search input (when no input/modal is active), `Escape` clears search when `currentView === 'search'`
